@@ -1,0 +1,283 @@
+openapi: 3.1.0
+info:
+  title: Цифровой двойник разработчика — API для веб-интерфейса
+  version: 1.0.0
+  description: |
+    Контракт между бэкендом двойника (его пишет ученик, шаг 5 сквозного проекта)
+    и веб-интерфейсом digital-twin-ui. Если бэкенд отвечает по этому контракту,
+    интерфейс работает с ним без изменений.
+
+    Общие правила:
+    - Все тела запросов и ответов — JSON в UTF-8.
+    - Ошибка — любой код 4xx/5xx с телом `{"error": "понятный человеку текст"}`.
+    - CORS: браузер открывает интерфейс на http://localhost:8091 и ходит в API напрямую.
+      Бэкенд отвечает на preflight `OPTIONS` и ставит `Access-Control-Allow-Origin`
+      только для адресов интерфейса (в эталоне — переменная `UI_ORIGIN`).
+      Не ставьте `*`: авторизации нет, а `*` пустит в ваши заметки любой открытый сайт.
+    - Двойник ничего не отправляет сам: наружу текст уходит только из `approve`.
+servers:
+  - url: http://localhost:8090
+paths:
+  /v1/health:
+    get:
+      summary: Живой ли двойник
+      operationId: health
+      responses:
+        "200":
+          description: Двойник работает
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /v1/standup:
+    post:
+      summary: Сгенерировать апдейт для дейлика
+      description: Создаёт черновик kind=standup в статусе pending. Тело запроса не нужно.
+      operationId: createStandup
+      responses:
+        "201":
+          description: Черновик апдейта
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Draft" }
+        "502": { $ref: "#/components/responses/Error" }
+
+  /v1/messages:
+    post:
+      summary: Входящее сообщение из чата
+      description: |
+        Двойник решает, адресовано ли сообщение вам (классификатор, шаг 1), и отвечает по контексту.
+        Для kind=answer и kind=later создаётся черновик kind=reply. Для not_me и yourself черновика нет.
+      operationId: postMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, example: "На сколько кэшируем статусы заказов?" }
+      responses:
+        "200":
+          description: Решение двойника
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reply]
+                properties:
+                  reply: { $ref: "#/components/schemas/Reply" }
+                  draft: { $ref: "#/components/schemas/Draft" }
+        "400": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+
+  /v1/drafts:
+    get:
+      summary: Список черновиков, новые сначала
+      operationId: listDrafts
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Фильтр по статусу. Без него — все.
+          schema: { $ref: "#/components/schemas/DraftStatus" }
+      responses:
+        "200":
+          description: Черновики. Пустой список — `{"drafts": []}`, не null.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [drafts]
+                properties:
+                  drafts:
+                    type: array
+                    items: { $ref: "#/components/schemas/Draft" }
+
+  /v1/drafts/{id}/approve:
+    post:
+      summary: Одобрить и отправить
+      description: |
+        Отправляет текст черновика (или исправленный из тела). Повторный approve уже
+        отправленного черновика ничего не отправляет и возвращает его как есть (200).
+        Если отправка упала — 502, черновик остаётся pending.
+      operationId: approveDraft
+      parameters:
+        - { $ref: "#/components/parameters/DraftID" }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string, description: "Исправленный текст. Пусто — отправить как есть." }
+      responses:
+        "200":
+          description: Черновик в статусе sent
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Draft" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+
+  /v1/drafts/{id}/reject:
+    post:
+      summary: Отклонить
+      operationId: rejectDraft
+      parameters:
+        - { $ref: "#/components/parameters/DraftID" }
+      responses:
+        "200":
+          description: Черновик в статусе rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Draft" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/chat:
+    post:
+      summary: Спросить двойника
+      description: Ответ по вашему контексту с источниками. Без классификатора и без черновика.
+      operationId: chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: { type: string, example: "Какой таймаут мы поставили на запрос к шлюзу?" }
+      responses:
+        "200":
+          description: Ответ
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Reply" }
+        "400": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+
+  /v1/eval:
+    post:
+      summary: Прогнать evals
+      description: Прогоняет вопросы из data/evals.json так же, как `go run . eval`.
+      operationId: runEval
+      responses:
+        "200":
+          description: Результат
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalResult" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /v1/redactions:
+    get:
+      summary: Где из контекста убраны секреты
+      description: Сами секреты не возвращаются никогда — только файл и сработавшее правило.
+      operationId: listRedactions
+      responses:
+        "200":
+          description: Список, пустой — `{"items": []}`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Redaction" }
+
+components:
+  parameters:
+    DraftID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    Error:
+      description: Ошибка
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok] }
+        model: { type: string, description: "demo или имя модели", example: demo }
+    DraftStatus:
+      type: string
+      enum: [pending, sending, sent, rejected]
+    Source:
+      type: object
+      required: [n, doc]
+      properties:
+        n: { type: integer, description: "Номер, на который ссылается ответ: [1]" }
+        doc: { type: string, example: "2026-11-30-1-1-с-тимлидом.md" }
+        section: { type: string }
+        score: { type: number, description: "Косинусное сходство 0..1" }
+        snippet: { type: string, description: "Начало фрагмента, до ~300 символов" }
+    Reply:
+      type: object
+      required: [kind, text]
+      properties:
+        kind:
+          type: string
+          enum: [answer, later, yourself, not_me]
+          description: |
+            answer — ответ по контексту; later — в контексте нет ответа, вежливая отсрочка;
+            yourself — просьба о доступах, секретах или деньгах, отвечает человек; not_me — сообщение не вам.
+        text: { type: string }
+        sources:
+          type: array
+          items: { $ref: "#/components/schemas/Source" }
+        prob: { type: number, description: "Вероятность «сообщение мне» от классификатора" }
+    Draft:
+      type: object
+      required: [id, kind, text, status, created_at]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [reply, standup] }
+        question: { type: string, description: "Входящее сообщение, на которое отвечает reply" }
+        text: { type: string }
+        sources:
+          type: array
+          items: { $ref: "#/components/schemas/Source" }
+        status: { $ref: "#/components/schemas/DraftStatus" }
+        created_at: { type: string, format: date-time }
+        sent_at: { type: string, format: date-time }
+    EvalResult:
+      type: object
+      required: [passed, total, cases]
+      properties:
+        passed: { type: integer }
+        total: { type: integer }
+        cases:
+          type: array
+          items:
+            type: object
+            required: [question, kind, answer, ok, problems]
+            properties:
+              question: { type: string }
+              kind: { type: string }
+              answer: { type: string }
+              ok: { type: boolean }
+              problems: { type: array, items: { type: string } }
+    Redaction:
+      type: object
+      required: [source, rule]
+      properties:
+        source: { type: string, example: "notes/2026-12-01-стейджинг.md" }
+        rule: { type: string, example: url_password }
